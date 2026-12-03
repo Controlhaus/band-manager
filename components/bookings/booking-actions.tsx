@@ -42,11 +42,22 @@ export function NudgeButton({ groupId }: { groupId: string }) {
   );
 }
 
-export function CancelBookingButton({ groupId, slug }: { groupId: string; slug: string }) {
+export function CancelBookingButton({
+  groupId,
+  slug,
+  isDraft = false,
+}: {
+  groupId: string;
+  slug: string;
+  isDraft?: boolean;
+}) {
   const router = useRouter();
   const [pending, setPending] = React.useState(false);
   async function cancel() {
-    if (!confirm("Cancel this booking? All candidate dates will be cancelled and members notified.")) return;
+    const message = isDraft
+      ? "Cancel this draft booking? Nobody will be notified."
+      : "Cancel this booking? All candidate dates will be cancelled and members notified.";
+    if (!confirm(message)) return;
     setPending(true);
     const res = await cancelBookingGroup({ groupId });
     setPending(false);

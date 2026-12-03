@@ -20,9 +20,17 @@ export default async function CalendarPage({
   const act = await loadActForUser(user, slug);
   if (!act) notFound();
 
+  const canManageBooking = can(act.role, "booking:manage");
+
   const [entries, eventTypes] = await Promise.all([
     prisma.calendarEntry.findMany({
-      where: { actId: act.id },
+      where: {
+        actId: act.id,
+        // Draft booking candidates are visible to booking managers only.
+        ...(canManageBooking
+          ? {}
+          : { OR: [{ bookingGroupId: null }, { bookingGroup: { status: { not: "DRAFT" } } }] }),
+      },
       include: { eventType: { select: { name: true } } },
       orderBy: { startsAt: "asc" },
     }),

@@ -137,6 +137,7 @@ enum EntryStatus {
 }
 
 enum BookingStatus {
+  DRAFT
   OPEN
   CONFIRMED
   CANCELLED
@@ -156,6 +157,7 @@ enum NotificationType {
   ENTRY_CHANGED
   BOOKING_CANCELLED
   MEMBER_ADDED
+  GIG_NOTIFICATION
 }
 
 // Set List library — a set entry is either a song reference or a "banter"
@@ -199,6 +201,7 @@ model User {
   createdSetLists       SetList[]              @relation("SetListCreatedBy")
   createdImportSessions SongImportSession[]    @relation("ImportCreatedBy")
   createdSetlistLinks   SetlistLink[]          @relation("SetlistLinkCreatedBy")
+  entryParticipations   EntryParticipant[]
 
   @@map("user")
 }
@@ -525,6 +528,7 @@ model CalendarEntry {
   acknowledgements      EntryAcknowledgement[]
   changeLogs            EntryChangeLog[]
   confirmedForGroup     BookingGroup?          @relation("ConfirmedEntry")
+  participants          EntryParticipant[]
 
   @@index([actId])
   @@index([startsAt])
@@ -562,6 +566,23 @@ model BookingGroup {
   @@index([actId])
   @@index([setListId])
   @@map("booking_group")
+}
+
+// Members selected for an entry (booking candidate or standalone). Only
+// participants are polled/notified and listed for attendance.
+model EntryParticipant {
+  id         String        @id @default(cuid())
+  entryId    String
+  entry      CalendarEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  userId     String
+  user       User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  // Last explicit gig/poll notification sent to this member.
+  notifiedAt DateTime?
+  createdAt  DateTime      @default(now())
+
+  @@unique([entryId, userId])
+  @@index([userId])
+  @@map("entry_participant")
 }
 
 model AvailabilityResponse {

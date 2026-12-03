@@ -68,3 +68,31 @@ export async function actMemberIds(
   });
   return rows.map((r) => r.userId);
 }
+
+/** Participant user ids of one calendar entry. */
+export async function entryParticipantIds(
+  entryId: string,
+  client: TxClient = prisma,
+): Promise<string[]> {
+  const rows = await client.entryParticipant.findMany({
+    where: { entryId },
+    select: { userId: true },
+  });
+  return rows.map((r) => r.userId);
+}
+
+/**
+ * Participant user ids of a booking group: the union across its candidates
+ * (kept in sync, so effectively the booking's member list).
+ */
+export async function bookingParticipantIds(
+  groupId: string,
+  client: TxClient = prisma,
+): Promise<string[]> {
+  const rows = await client.entryParticipant.findMany({
+    where: { entry: { bookingGroupId: groupId } },
+    select: { userId: true },
+    distinct: ["userId"],
+  });
+  return rows.map((r) => r.userId);
+}

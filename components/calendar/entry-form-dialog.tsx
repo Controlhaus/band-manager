@@ -68,6 +68,7 @@ export function EntryFormDialog({
     initial?.eventTypeId ?? "",
   );
   const [addDownbeat, setAddDownbeat] = React.useState(initial?.addDownbeat ?? false);
+  const [notifyMembers, setNotifyMembers] = React.useState(true);
 
   async function onSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -89,7 +90,7 @@ export function EntryFormDialog({
 
     setPending(true);
     const res = initial
-      ? await updateCalendarEntry({ entryId: initial.entryId, ...payload })
+      ? await updateCalendarEntry({ entryId: initial.entryId, notifyMembers, ...payload })
       : await createCalendarEntry({ actId: actId!, ...payload });
     setPending(false);
     if (!res.ok) {
@@ -200,6 +201,16 @@ export function EntryFormDialog({
             <Label htmlFor="notes">Notes (markdown)</Label>
             <Textarea id="notes" name="notes" rows={3} defaultValue={initial?.notes} />
           </div>
+
+          {initial && (
+            <label className="flex items-center gap-2 text-sm">
+              <Checkbox
+                checked={notifyMembers}
+                onCheckedChange={(v) => setNotifyMembers(Boolean(v))}
+              />
+              Notify members about this change
+            </label>
+          )}
 
           <DialogFooter>
             <Button type="submit" disabled={pending}>

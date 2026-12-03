@@ -6,7 +6,8 @@ import { getSession } from "@/lib/session";
 import { formatInAct, zonedInputToUtc } from "@/lib/tz";
 import { entryFieldsSchema, buildTimes, type EntryFields } from "@/lib/entry-form";
 import {
-  actMemberIds,
+  bookingParticipantIds,
+  entryParticipantIds,
   createNotifications,
   emailNotifications,
   type NotificationInput,
@@ -107,6 +108,27 @@ async function buildCandidate(
   };
 }
 
+/**
+ * Validate member ids against the act's memberships (plus the creator, if a
+ * member). Returns the de-duplicated ids or an error.
+ */
+async function resolveMemberIds(
+  actId: string,
+  memberIds: string[],
+  creatorId: string,
+): Promise<{ ok: true; ids: string[] } | { ok: false; error: string }> {
+  const requested = new Set(memberIds);
+  const rows = await prisma.actMembership.findMany({
+    where: { actId, userId: { in: [...requested, creatorId] } },
+    select: { userId: true },
+  });
+  const valid = new Set(rows.map((r) => r.userId));
+  if ([...requested].some((id) => !valid.has(id))) {
+    return { ok: false, error: "Some selected members aren't part of this act." };
+  }
+  return { ok: true, ids: [...valid] };
+}
+
 function pollNotification(
   group: { id: string; title: string },
   act: { slug: string; name: string },
@@ -130,6 +152,8 @@ const createSchema = z.object({
   responseDeadline: z.string().optional(),
   setListId: z.string().min(1).optional().nullable(),
   candidates: z.array(entryFieldsSchema).min(1, "Add at least one candidate date."),
+  memberIds: z.array(z.string().min(1)).min(1, "Select at least one member."),
+  draft: z.boolean(),
 });
 
 export async function createBookingGroup(
@@ -156,6 +180,11 @@ export async function createBookingGroup(
 
     const setListId = await resolveSetListId(act.id, data.setListId);
 
+    const members = await resolveMemberIds(act.id, data.memberIds, user.id);
+    if (!members.ok) return { ok: false, error: members.error };
+    const memberIds = members.ids;
+    const notifiedAt = data.draft ? null : new Date();
+
     const group = await prisma.$transaction(async (tx) => {
       const g = await tx.bookingGroup.create({
         data: {
@@ -166,21 +195,35 @@ export async function createBookingGroup(
           venueNotes: data.venueNotes || null,
           responseDeadline: deadline,
           setListId,
+          status: data.draft ? "DRAFT" : "OPEN",
           createdById: user.id,
         },
         select: { id: true, title: true },
       });
       for (const c of candidates) {
         await tx.calendarEntry.create({
-          data: { ...c, actId: act.id, status: "TENTATIVE", bookingGroupId: g.id, createdById: user.id },
+          data: {
+            ...c,
+            actId: act.id,
+            status: "TENTATIVE",
+            bookingGroupId: g.id,
+            createdById: user.id,
+            participants: {
+              createMany: { data: memberIds.map((userId) => ({ userId, notifiedAt })) },
+            },
+          },
         });
       }
-      const memberIds = await actMemberIds(act.id, tx);
-      await createNotifications(tx, memberIds, pollNotification(g, act));
+      // Drafts notify nobody until published (notifyBookingMembers).
+      if (!data.draft) {
+        await createNotifications(tx, memberIds, pollNotification(g, act));
+      }
       return g;
     });
 
-    await emailNotifications(await actMemberIds(act.id), pollNotification(group, act));
+    if (!data.draft) {
+      await emailNotifications(memberIds, pollNotification(group, act));
+    }
     revalidatePath(`/acts/${act.slug}/bookings`);
     revalidatePath(`/acts/${act.slug}/calendar`);
     return { ok: true, data: { id: group.id } };
@@ -271,13 +314,22 @@ export async function addBookingCandidate(
     });
     if (!group) return { ok: false, error: "Booking not found." };
     await requireCapability(user, group.actId, "booking:manage");
-    if (group.status !== "OPEN") {
+    if (group.status !== "OPEN" && group.status !== "DRAFT") {
       return { ok: false, error: "This booking is no longer open." };
     }
     const built = await buildCandidate(group.actId, group.act.timezone, fields);
     if (!built.ok) return { ok: false, error: built.error };
+    // Candidates share the booking's member list.
+    const memberIds = await bookingParticipantIds(group.id);
     await prisma.calendarEntry.create({
-      data: { ...built.data, actId: group.actId, status: "TENTATIVE", bookingGroupId: group.id, createdById: user.id },
+      data: {
+        ...built.data,
+        actId: group.actId,
+        status: "TENTATIVE",
+        bookingGroupId: group.id,
+        createdById: user.id,
+        participants: { createMany: { data: memberIds.map((userId) => ({ userId })) } },
+      },
     });
     revalidatePath(`/acts/${group.act.slug}/bookings/${group.id}`);
     revalidatePath(`/acts/${group.act.slug}/calendar`);
@@ -297,7 +349,7 @@ export async function removeBookingCandidate(input: {
     });
     if (!entry || !entry.bookingGroup) return { ok: false, error: "Candidate not found." };
     await requireCapability(user, entry.actId, "booking:manage");
-    if (entry.bookingGroup.status !== "OPEN") {
+    if (entry.bookingGroup.status !== "OPEN" && entry.bookingGroup.status !== "DRAFT") {
       return { ok: false, error: "This booking is no longer open." };
     }
     const count = await prisma.calendarEntry.count({
@@ -335,6 +387,13 @@ export async function setAvailability(input: {
     await requireCapability(user, entry.actId, "booking:respond");
     if (entry.bookingGroup.status !== "OPEN") {
       return { ok: false, error: "This poll is closed." };
+    }
+    const participant = await prisma.entryParticipant.findUnique({
+      where: { entryId_userId: { entryId, userId: user.id } },
+      select: { id: true },
+    });
+    if (!participant) {
+      return { ok: false, error: "You aren't one of the members on this booking." };
     }
 
     if (answer === null) {
@@ -376,7 +435,7 @@ export async function nudgeBooking(input: {
     if (group.status !== "OPEN") return { ok: false, error: "This poll is closed." };
 
     const candidateIds = group.candidates.map((c) => c.id);
-    const memberIds = await actMemberIds(group.actId);
+    const memberIds = await bookingParticipantIds(group.id);
     const responses = await prisma.availabilityResponse.findMany({
       where: { entryId: { in: candidateIds } },
       select: { userId: true, entryId: true },
@@ -449,7 +508,7 @@ export async function confirmBookingDate(
       linkPath: `/acts/${group.act.slug}/calendar/${winner.id}`,
     };
 
-    const memberIds = await actMemberIds(group.actId);
+    const memberIds = await entryParticipantIds(winner.id);
 
     await prisma.$transaction(async (tx) => {
       // Winner confirmed; siblings cancelled.
@@ -498,7 +557,64 @@ export async function confirmBookingDate(
   });
 }
 
-// ---- Cancel booking group (OPEN) ----
+// ---- Notify members (poll phase) ----
+
+/**
+ * Send the availability poll to all booking members, or a subset. Publishing
+ * a DRAFT (status → OPEN) happens on the first notify.
+ */
+export async function notifyBookingMembers(input: {
+  groupId: string;
+  userIds?: string[];
+}): Promise<ActionResult<{ published: boolean }>> {
+  return runAction(async () => {
+    const user = await requireUser();
+    const { groupId, userIds } = z
+      .object({
+        groupId: z.string().min(1),
+        userIds: z.array(z.string().min(1)).optional(),
+      })
+      .parse(input);
+    const group = await prisma.bookingGroup.findUnique({
+      where: { id: groupId },
+      include: { act: { select: { slug: true, name: true } } },
+    });
+    if (!group) return { ok: false, error: "Booking not found." };
+    await requireCapability(user, group.actId, "booking:manage");
+    if (group.status !== "OPEN" && group.status !== "DRAFT") {
+      return { ok: false, error: "This booking is no longer open." };
+    }
+
+    const participants = await bookingParticipantIds(group.id);
+    const targets = userIds
+      ? participants.filter((id) => userIds.includes(id))
+      : participants;
+    if (targets.length === 0) return { ok: false, error: "No members to notify." };
+
+    const publish = group.status === "DRAFT";
+    const note = pollNotification(group, group.act);
+    await prisma.$transaction(async (tx) => {
+      if (publish) {
+        await tx.bookingGroup.update({
+          where: { id: group.id },
+          data: { status: "OPEN" },
+        });
+      }
+      await createNotifications(tx, targets, note);
+      await tx.entryParticipant.updateMany({
+        where: { entry: { bookingGroupId: group.id }, userId: { in: targets } },
+        data: { notifiedAt: new Date() },
+      });
+    });
+    await emailNotifications(targets, note);
+    revalidatePath(`/acts/${group.act.slug}/bookings`);
+    revalidatePath(`/acts/${group.act.slug}/bookings/${group.id}`);
+    revalidatePath(`/acts/${group.act.slug}/calendar`);
+    return { ok: true, data: { published: publish } };
+  });
+}
+
+// ---- Cancel booking group (OPEN / DRAFT) ----
 
 export async function cancelBookingGroup(input: {
   groupId: string;
@@ -512,8 +628,8 @@ export async function cancelBookingGroup(input: {
     });
     if (!group) return { ok: false, error: "Booking not found." };
     await requireCapability(user, group.actId, "booking:manage");
-    if (group.status !== "OPEN") {
-      return { ok: false, error: "Only an open booking can be cancelled here." };
+    if (group.status !== "OPEN" && group.status !== "DRAFT") {
+      return { ok: false, error: "Only an open or draft booking can be cancelled here." };
     }
 
     const note: NotificationInput = {
@@ -522,7 +638,9 @@ export async function cancelBookingGroup(input: {
       body: `The booking "${group.title}" has been cancelled.`,
       linkPath: `/acts/${group.act.slug}/bookings/${group.id}`,
     };
-    const memberIds = await actMemberIds(group.actId);
+    // Nobody was told about a draft, so nobody is told it's cancelled.
+    const memberIds =
+      group.status === "DRAFT" ? [] : await bookingParticipantIds(group.id);
 
     await prisma.$transaction(async (tx) => {
       await tx.calendarEntry.updateMany({

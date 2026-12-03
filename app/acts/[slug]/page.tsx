@@ -4,6 +4,7 @@ import { CalendarDays, Music, Users } from "lucide-react";
 import { requireSession } from "@/lib/session";
 import { loadActForUser } from "@/lib/act-access";
 import { prisma } from "@/lib/prisma";
+import { can } from "@/lib/roles";
 import { formatInAct } from "@/lib/tz";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -23,6 +24,8 @@ export default async function ActDashboard({
   const act = await loadActForUser(user, slug);
   if (!act) notFound();
 
+  const canManageBooking = can(act.role, "booking:manage");
+
   const [upcoming, recentSongs, memberCount, songCount, confirmedUpcoming] =
     await Promise.all([
       prisma.calendarEntry.findMany({
@@ -30,6 +33,10 @@ export default async function ActDashboard({
           actId: act.id,
           startsAt: { gte: new Date() },
           status: { not: "CANCELLED" },
+          // Draft booking candidates are visible to booking managers only.
+          ...(canManageBooking
+            ? {}
+            : { OR: [{ bookingGroupId: null }, { bookingGroup: { status: { not: "DRAFT" } } }] }),
         },
         orderBy: { startsAt: "asc" },
         take: 5,
@@ -46,6 +53,7 @@ export default async function ActDashboard({
           actId: act.id,
           status: "CONFIRMED",
           startsAt: { gte: new Date() },
+          participants: { some: { userId: user.id } },
         },
         include: { acknowledgements: { where: { userId: user.id } } },
         orderBy: { startsAt: "asc" },

@@ -14,6 +14,7 @@ import {
 } from "@/lib/entry-form";
 import {
   actMemberIds,
+  entryParticipantIds,
   createNotifications,
   emailNotifications,
   type NotificationInput,
@@ -62,13 +63,30 @@ async function validateEventType(
   return eventTypeId;
 }
 
+/**
+ * Validate member ids against the act's memberships. Omitted = all members.
+ */
+async function resolveMemberIds(
+  actId: string,
+  memberIds: string[] | undefined,
+): Promise<{ ok: true; ids: string[] } | { ok: false; error: string }> {
+  const all = await actMemberIds(actId);
+  if (!memberIds) return { ok: true, ids: all };
+  const valid = new Set(all);
+  const ids = [...new Set(memberIds)];
+  if (ids.some((id) => !valid.has(id))) {
+    return { ok: false, error: "Some selected members aren't part of this act." };
+  }
+  return { ok: true, ids };
+}
+
 export async function createCalendarEntry(
-  input: EntryInput & { actId: string },
+  input: EntryInput & { actId: string; memberIds?: string[] },
 ): Promise<ActionResult<{ id: string }>> {
   return runAction(async () => {
     const user = await requireUser();
-    const { actId, ...rest } = z
-      .object({ actId: z.string().min(1) })
+    const { actId, memberIds, ...rest } = z
+      .object({ actId: z.string().min(1), memberIds: z.array(z.string().min(1)).optional() })
       .and(entryFieldsSchema)
       .parse(input);
     await requireCapability(user, actId, "calendar:write");
@@ -83,6 +101,9 @@ export async function createCalendarEntry(
 
     const et = await validateEventType(rest.kind, rest.eventTypeId, actId);
     if (et && typeof et === "object") return { ok: false, error: et.error };
+
+    const members = await resolveMemberIds(actId, memberIds);
+    if (!members.ok) return { ok: false, error: members.error };
 
     const entry = await prisma.calendarEntry.create({
       data: {
@@ -100,6 +121,9 @@ export async function createCalendarEntry(
         locationUrl: rest.locationUrl || null,
         notes: rest.notes || null,
         createdById: user.id,
+        participants: {
+          createMany: { data: members.ids.map((userId) => ({ userId })) },
+        },
       },
       select: { id: true },
     });
@@ -109,12 +133,12 @@ export async function createCalendarEntry(
 }
 
 export async function updateCalendarEntry(
-  input: EntryInput & { entryId: string },
+  input: EntryInput & { entryId: string; notifyMembers?: boolean },
 ): Promise<ActionResult> {
   return runAction(async () => {
     const user = await requireUser();
-    const { entryId, ...rest } = z
-      .object({ entryId: z.string().min(1) })
+    const { entryId, notifyMembers = true, ...rest } = z
+      .object({ entryId: z.string().min(1), notifyMembers: z.boolean().optional() })
       .and(entryFieldsSchema)
       .parse(input);
 
@@ -163,7 +187,10 @@ export async function updateCalendarEntry(
       materialChanges = diffMaterial(before, after);
     }
 
-    const bumped = materialChanges.length > 0;
+    const changed = materialChanges.length > 0;
+    // A silent save still logs the change but doesn't bump the version, so
+    // members aren't flagged "re-confirm pending" without being told.
+    const bumped = changed && notifyMembers;
 
     await prisma.$transaction(async (tx) => {
       await tx.calendarEntry.update({
@@ -184,17 +211,19 @@ export async function updateCalendarEntry(
           ...(bumped ? { version: { increment: 1 } } : {}),
         },
       });
-      if (bumped) {
+      if (changed) {
         await tx.entryChangeLog.create({
           data: { entryId, changedById: user.id, changes: materialChanges },
         });
-        const memberIds = await actMemberIds(existing.actId, tx);
+      }
+      if (bumped) {
+        const memberIds = await entryParticipantIds(entryId, tx);
         await createNotifications(tx, memberIds, changedNotification(existing));
       }
     });
 
     if (bumped) {
-      const memberIds = await actMemberIds(existing.actId);
+      const memberIds = await entryParticipantIds(entryId);
       await emailNotifications(memberIds, changedNotification(existing));
     }
 
@@ -260,7 +289,7 @@ export async function deleteCalendarEntry(input: {
   });
 }
 
-/** Duplicate an entry to a new start (§14.13). Copies the set list reference, not attendance. */
+/** Duplicate an entry to a new start (§14.13). Copies the set list reference and members, not attendance. */
 export async function duplicateEntry(input: {
   entryId: string;
   startsAt: string;
@@ -276,6 +305,7 @@ export async function duplicateEntry(input: {
 
     const src = await prisma.calendarEntry.findUnique({
       where: { id: entryId },
+      include: { participants: { select: { userId: true } } },
     });
     if (!src) return { ok: false, error: "Entry not found." };
 
@@ -294,6 +324,9 @@ export async function duplicateEntry(input: {
         notes: src.notes,
         setListId: src.setListId,
         createdById: user.id,
+        participants: {
+          createMany: { data: src.participants.map((p) => ({ userId: p.userId })) },
+        },
       },
       select: { id: true },
     });
@@ -429,12 +462,160 @@ export async function cancelCalendarEntry(input: {
           changes: [{ field: "status", old: entry.status, new: "CANCELLED" }],
         },
       });
-      const memberIds = await actMemberIds(entry.actId, tx);
+      const memberIds = await entryParticipantIds(entryId, tx);
       await createNotifications(tx, memberIds, note);
     });
-    await emailNotifications(await actMemberIds(entry.actId), note);
+    await emailNotifications(await entryParticipantIds(entryId), note);
 
     revalidatePath(`/acts/${entry.act.slug}/calendar`);
+    revalidatePath(`/acts/${entry.act.slug}/calendar/${entryId}`);
+    return { ok: true };
+  });
+}
+
+// ---- Entry members ----
+
+const entryMemberSchema = z.object({
+  entryId: z.string().min(1),
+  userId: z.string().min(1),
+});
+
+/**
+ * Load an entry for member management. Booking candidates are kept in sync,
+ * so changes apply to every entry of the booking group.
+ */
+async function memberTarget(user: SessionUser, entryId: string) {
+  const entry = await prisma.calendarEntry.findUnique({
+    where: { id: entryId },
+    select: {
+      id: true,
+      actId: true,
+      bookingGroupId: true,
+      act: { select: { slug: true } },
+    },
+  });
+  if (!entry) return null;
+  await requireCapability(
+    user,
+    entry.actId,
+    entry.bookingGroupId ? "booking:manage" : "calendar:write",
+  );
+  const entryIds = entry.bookingGroupId
+    ? (
+        await prisma.calendarEntry.findMany({
+          where: { bookingGroupId: entry.bookingGroupId },
+          select: { id: true },
+        })
+      ).map((e) => e.id)
+    : [entry.id];
+  return { ...entry, entryIds };
+}
+
+function revalidateMembers(target: {
+  bookingGroupId: string | null;
+  entryIds: string[];
+  act: { slug: string };
+}) {
+  for (const id of target.entryIds) {
+    revalidatePath(`/acts/${target.act.slug}/calendar/${id}`);
+  }
+  if (target.bookingGroupId) {
+    revalidatePath(`/acts/${target.act.slug}/bookings/${target.bookingGroupId}`);
+  }
+}
+
+/** Add a member to an entry (silently — use Notify to tell them). */
+export async function addEntryMember(
+  input: z.infer<typeof entryMemberSchema>,
+): Promise<ActionResult> {
+  return runAction(async () => {
+    const user = await requireUser();
+    const { entryId, userId } = entryMemberSchema.parse(input);
+    const target = await memberTarget(user, entryId);
+    if (!target) return { ok: false, error: "Entry not found." };
+
+    const membership = await prisma.actMembership.findUnique({
+      where: { actId_userId: { actId: target.actId, userId } },
+      select: { id: true },
+    });
+    if (!membership) return { ok: false, error: "That user isn't a member of this act." };
+
+    await prisma.entryParticipant.createMany({
+      data: target.entryIds.map((id) => ({ entryId: id, userId })),
+      skipDuplicates: true,
+    });
+    revalidateMembers(target);
+    return { ok: true };
+  });
+}
+
+/** Remove a member from an entry. Their attendance/availability rows remain. */
+export async function removeEntryMember(
+  input: z.infer<typeof entryMemberSchema>,
+): Promise<ActionResult> {
+  return runAction(async () => {
+    const user = await requireUser();
+    const { entryId, userId } = entryMemberSchema.parse(input);
+    const target = await memberTarget(user, entryId);
+    if (!target) return { ok: false, error: "Entry not found." };
+
+    await prisma.entryParticipant.deleteMany({
+      where: { entryId: { in: target.entryIds }, userId },
+    });
+    revalidateMembers(target);
+    return { ok: true };
+  });
+}
+
+/** Send a gig notification to all entry members, or a subset. */
+export async function notifyEntryMembers(input: {
+  entryId: string;
+  userIds?: string[];
+}): Promise<ActionResult> {
+  return runAction(async () => {
+    const user = await requireUser();
+    const { entryId, userIds } = z
+      .object({
+        entryId: z.string().min(1),
+        userIds: z.array(z.string().min(1)).optional(),
+      })
+      .parse(input);
+    const entry = await prisma.calendarEntry.findUnique({
+      where: { id: entryId },
+      include: { act: { select: { slug: true, timezone: true, name: true } } },
+    });
+    if (!entry) return { ok: false, error: "Entry not found." };
+    await requireCapability(user, entry.actId, "booking:manage");
+    if (entry.status === "CANCELLED") {
+      return { ok: false, error: "This entry is cancelled." };
+    }
+    if (entry.status === "TENTATIVE" && entry.bookingGroupId) {
+      return { ok: false, error: "Notify members from the booking page." };
+    }
+
+    const participants = await entryParticipantIds(entryId);
+    const targets = userIds
+      ? participants.filter((id) => userIds.includes(id))
+      : participants;
+    if (targets.length === 0) return { ok: false, error: "No members to notify." };
+
+    const when = formatInAct(entry.startsAt, entry.act.timezone, "EEE d MMM yyyy, HH:mm");
+    const where = entry.locationName ? ` at ${entry.locationName}` : "";
+    const note: NotificationInput = {
+      type: "GIG_NOTIFICATION",
+      title: `Gig: ${entry.title} (${entry.act.name})`,
+      body: `"${entry.title}" is on ${when}${where}. Please confirm your attendance.`,
+      linkPath: `/acts/${entry.act.slug}/calendar/${entryId}`,
+    };
+
+    await prisma.$transaction(async (tx) => {
+      await createNotifications(tx, targets, note);
+      await tx.entryParticipant.updateMany({
+        where: { entryId, userId: { in: targets } },
+        data: { notifiedAt: new Date() },
+      });
+    });
+    await emailNotifications(targets, note);
     revalidatePath(`/acts/${entry.act.slug}/calendar/${entryId}`);
     return { ok: true };
   });

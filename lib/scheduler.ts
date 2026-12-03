@@ -1,7 +1,7 @@
 import cron from "node-cron";
 import { prisma } from "./prisma";
 import {
-  actMemberIds,
+  bookingParticipantIds,
   createNotifications,
   emailNotifications,
   type NotificationInput,
@@ -66,7 +66,7 @@ export async function runDeadlineReminders(): Promise<void> {
 
   for (const g of groups) {
     const candidateIds = g.candidates.map((c) => c.id);
-    const memberIds = await actMemberIds(g.actId);
+    const memberIds = await bookingParticipantIds(g.id);
     const responses = await prisma.availabilityResponse.findMany({
       where: { entryId: { in: candidateIds } },
       select: { userId: true, entryId: true },

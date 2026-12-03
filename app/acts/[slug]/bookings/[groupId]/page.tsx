@@ -27,6 +27,11 @@ import {
   ConfirmDateButton,
   NudgeButton,
 } from "@/components/bookings/booking-actions";
+import {
+  AddMemberSelect,
+  NotifyMembersButton,
+  RemoveMemberButton,
+} from "@/components/calendar/participants";
 import type { AvailabilityAnswer } from "@prisma/client";
 
 export const dynamic = "force-dynamic";
@@ -57,11 +62,19 @@ export default async function BookingDetailPage({
   });
   if (!group) notFound();
 
-  const [members, responses, setLists] = await Promise.all([
+  const canManage = can(act.role, "booking:manage");
+  // Drafts are visible to booking managers only.
+  if (group.status === "DRAFT" && !canManage) notFound();
+
+  const [members, participantRows, responses, setLists] = await Promise.all([
     prisma.actMembership.findMany({
       where: { actId: act.id },
       include: { user: { select: { id: true, name: true } } },
       orderBy: { user: { name: "asc" } },
+    }),
+    prisma.entryParticipant.findMany({
+      where: { entry: { bookingGroupId: group.id } },
+      select: { userId: true, notifiedAt: true },
     }),
     prisma.availabilityResponse.findMany({
       where: { entryId: { in: group.candidates.map((c) => c.id) } },
@@ -74,9 +87,25 @@ export default async function BookingDetailPage({
   ]);
 
   const tz = act.timezone;
-  const canManage = can(act.role, "booking:manage");
   const canRespond = can(act.role, "booking:respond");
   const isOpen = group.status === "OPEN";
+  const isDraft = group.status === "DRAFT";
+
+  // Booking members: union across candidates (kept in sync), latest notify.
+  const notifiedByUser = new Map<string, Date | null>();
+  for (const p of participantRows) {
+    const prev = notifiedByUser.get(p.userId) ?? null;
+    notifiedByUser.set(
+      p.userId,
+      prev && (!p.notifiedAt || prev > p.notifiedAt) ? prev : p.notifiedAt,
+    );
+  }
+  const participants = members.filter((m) => notifiedByUser.has(m.userId));
+  const nonParticipants = members.filter((m) => !notifiedByUser.has(m.userId));
+  const isParticipant = notifiedByUser.has(user.id);
+  const canAnswer = canRespond && isParticipant;
+  // Member add/remove targets any candidate; the server syncs the whole group.
+  const memberEntryId = group.candidates[0]?.id;
 
   // responses keyed by `${entryId}:${userId}`
   const respMap = new Map<string, (typeof responses)[number]>();
@@ -91,7 +120,15 @@ export default async function BookingDetailPage({
         <div>
           <div className="mb-1 flex items-center gap-2">
             <Badge
-              variant={isOpen ? "secondary" : group.status === "CONFIRMED" ? "default" : "destructive"}
+              variant={
+                isDraft
+                  ? "outline"
+                  : isOpen
+                    ? "secondary"
+                    : group.status === "CONFIRMED"
+                      ? "default"
+                      : "destructive"
+              }
             >
               {group.status}
             </Badge>
@@ -110,10 +147,10 @@ export default async function BookingDetailPage({
           )}
           {group.venueNotes && <p className="mt-1 text-sm">{group.venueNotes}</p>}
         </div>
-        {canManage && isOpen && (
+        {canManage && (isOpen || isDraft) && (
           <div className="flex flex-wrap gap-2">
-            <NudgeButton groupId={group.id} />
-            <CancelBookingButton groupId={group.id} slug={slug} />
+            {isOpen && <NudgeButton groupId={group.id} />}
+            <CancelBookingButton groupId={group.id} slug={slug} isDraft={isDraft} />
           </div>
         )}
       </div>
@@ -149,14 +186,74 @@ export default async function BookingDetailPage({
         </CardContent>
       </Card>
 
+      {/* Members */}
+      {canManage && (isOpen || isDraft) && memberEntryId && (
+        <Card>
+          <CardHeader className="flex-row items-center justify-between space-y-0">
+            <div>
+              <CardTitle className="text-base">Members ({participants.length})</CardTitle>
+              {isDraft && (
+                <p className="mt-1 text-sm text-muted-foreground">
+                  Draft — nobody has been notified. Notifying publishes the booking.
+                </p>
+              )}
+            </div>
+            {participants.length > 0 && (
+              <NotifyMembersButton
+                target={{ kind: "booking", groupId: group.id }}
+                label="Notify all"
+              />
+            )}
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <ul className="divide-y">
+              {participants.map((m) => {
+                const notifiedAt = notifiedByUser.get(m.userId);
+                return (
+                  <li key={m.id} className="flex items-center justify-between gap-2 py-2 text-sm">
+                    <span>{m.user.name}</span>
+                    <span className="flex items-center gap-2">
+                      <span className="text-xs text-muted-foreground">
+                        {notifiedAt
+                          ? `notified ${formatInAct(notifiedAt, tz, "d MMM HH:mm")}`
+                          : "not notified"}
+                      </span>
+                      <NotifyMembersButton
+                        target={{ kind: "booking", groupId: group.id }}
+                        userIds={[m.userId]}
+                        label="Notify"
+                        variant="ghost"
+                      />
+                      <RemoveMemberButton
+                        entryId={memberEntryId}
+                        userId={m.userId}
+                        name={m.user.name}
+                      />
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+            <AddMemberSelect
+              entryId={memberEntryId}
+              options={nonParticipants.map((m) => m.user)}
+            />
+          </CardContent>
+        </Card>
+      )}
+
       {/* Your availability */}
-      {canRespond && isOpen && (
+      {isOpen && (canAnswer || canManage) && (
         <Card>
           <CardHeader>
-            <CardTitle className="text-base">Your availability</CardTitle>
-            <p className="text-sm text-muted-foreground">
-              Available = you&apos;re committing to play if this date is chosen.
-            </p>
+            <CardTitle className="text-base">
+              {canAnswer ? "Your availability" : "Candidate dates"}
+            </CardTitle>
+            {canAnswer && (
+              <p className="text-sm text-muted-foreground">
+                Available = you&apos;re committing to play if this date is chosen.
+              </p>
+            )}
           </CardHeader>
           <CardContent className="space-y-4">
             {group.candidates.map((c, i) => (
@@ -171,7 +268,7 @@ export default async function BookingDetailPage({
                   )}
                 </div>
                 <div className="flex items-center gap-2">
-                  <AvailabilityControl entryId={c.id} value={myAnswer(c.id)} />
+                  {canAnswer && <AvailabilityControl entryId={c.id} value={myAnswer(c.id)} />}
                   {canManage && (
                     <ConfirmDateButton
                       groupId={group.id}
@@ -208,7 +305,7 @@ export default async function BookingDetailPage({
               </TableRow>
             </TableHeader>
             <TableBody>
-              {members.map((m) => (
+              {participants.map((m) => (
                 <TableRow key={m.id}>
                   <TableCell className="font-medium">{m.user.name}</TableCell>
                   {group.candidates.map((c) => {

@@ -27,9 +27,12 @@ export default async function BookingsPage({
   const act = await loadActForUser(user, slug);
   if (!act) notFound();
 
-  const [groups, eventTypes] = await Promise.all([
+  const canManage = can(act.role, "booking:manage");
+
+  const [groups, eventTypes, members] = await Promise.all([
     prisma.bookingGroup.findMany({
-      where: { actId: act.id },
+      // Drafts are visible to booking managers only.
+      where: { actId: act.id, ...(canManage ? {} : { status: { not: "DRAFT" } }) },
       include: {
         candidates: { select: { id: true, startsAt: true, status: true } },
         _count: { select: { candidates: true } },
@@ -37,6 +40,11 @@ export default async function BookingsPage({
       orderBy: { createdAt: "desc" },
     }),
     getActEventTypes(act.id),
+    prisma.actMembership.findMany({
+      where: { actId: act.id },
+      select: { user: { select: { id: true, name: true } } },
+      orderBy: { user: { name: "asc" } },
+    }),
   ]);
 
   const setLists = await prisma.setList.findMany({
@@ -45,9 +53,9 @@ export default async function BookingsPage({
     orderBy: { name: "asc" },
   });
 
-  const canManage = can(act.role, "booking:manage");
+  const drafts = groups.filter((g) => g.status === "DRAFT");
   const open = groups.filter((g) => g.status === "OPEN");
-  const resolved = groups.filter((g) => g.status !== "OPEN");
+  const resolved = groups.filter((g) => g.status !== "OPEN" && g.status !== "DRAFT");
 
   function Row({ g }: { g: (typeof groups)[number] }) {
     const dates = g.candidates
@@ -68,7 +76,13 @@ export default async function BookingsPage({
         </div>
         <Badge
           variant={
-            g.status === "OPEN" ? "secondary" : g.status === "CONFIRMED" ? "default" : "destructive"
+            g.status === "DRAFT"
+              ? "outline"
+              : g.status === "OPEN"
+                ? "secondary"
+                : g.status === "CONFIRMED"
+                  ? "default"
+                  : "destructive"
           }
         >
           {g.status}
@@ -92,9 +106,23 @@ export default async function BookingsPage({
             slug={slug}
             eventTypes={eventTypes.map((t) => ({ id: t.id, name: t.name }))}
             setLists={setLists}
+            members={members.map((m) => m.user)}
           />
         )}
       </div>
+
+      {drafts.length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">Drafts ({drafts.length})</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-2">
+            {drafts.map((g) => (
+              <Row key={g.id} g={g} />
+            ))}
+          </CardContent>
+        </Card>
+      )}
 
       <Card>
         <CardHeader>

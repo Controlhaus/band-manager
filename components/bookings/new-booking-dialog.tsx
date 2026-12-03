@@ -65,11 +65,13 @@ export function NewBookingDialog({
   slug,
   eventTypes,
   setLists,
+  members,
 }: {
   actId: string;
   slug: string;
   eventTypes: EventType[];
   setLists: { id: string; name: string }[];
+  members: { id: string; name: string }[];
 }) {
   const router = useRouter();
   const [open, setOpen] = React.useState(false);
@@ -81,12 +83,17 @@ export function NewBookingDialog({
   const [responseDeadline, setResponseDeadline] = React.useState("");
   const [setListId, setSetListId] = React.useState("");
   const [candidates, setCandidates] = React.useState<Candidate[]>([emptyCandidate("")]);
+  const [memberIds, setMemberIds] = React.useState<string[]>(() => members.map((m) => m.id));
 
   function patch(i: number, p: Partial<Candidate>) {
     setCandidates((prev) => prev.map((c, ci) => (ci === i ? { ...c, ...p } : c)));
   }
 
-  async function submit() {
+  function toggleMember(id: string, checked: boolean) {
+    setMemberIds((prev) => (checked ? [...prev, id] : prev.filter((m) => m !== id)));
+  }
+
+  async function submit(draft: boolean) {
     setPending(true);
     const res = await createBookingGroup({
       actId,
@@ -110,13 +117,19 @@ export function NewBookingDialog({
         locationUrl: c.locationUrl || undefined,
         notes: c.notes || undefined,
       })),
+      memberIds,
+      draft,
     });
     setPending(false);
     if (!res.ok) {
       toast({ variant: "destructive", title: "Could not create booking", description: res.error });
       return;
     }
-    toast({ title: "Booking created", description: "Members have been notified to respond." });
+    toast(
+      draft
+        ? { title: "Draft saved", description: "Nobody has been notified yet." }
+        : { title: "Booking created", description: "Members have been notified to respond." },
+    );
     setOpen(false);
     if (res.data?.id) router.push(`/acts/${slug}/bookings/${res.data.id}`);
     else router.refresh();
@@ -155,6 +168,21 @@ export function NewBookingDialog({
           <div className="space-y-2">
             <Label htmlFor="b-deadline">Response deadline (optional)</Label>
             <Input id="b-deadline" type="datetime-local" value={responseDeadline} onChange={(e) => setResponseDeadline(e.target.value)} />
+          </div>
+
+          <div className="space-y-2">
+            <Label>Members</Label>
+            <div className="grid grid-cols-2 gap-2 rounded-md border p-3">
+              {members.map((m) => (
+                <label key={m.id} className="flex items-center gap-2 text-sm">
+                  <Checkbox
+                    checked={memberIds.includes(m.id)}
+                    onCheckedChange={(v) => toggleMember(m.id, Boolean(v))}
+                  />
+                  {m.name}
+                </label>
+              ))}
+            </div>
           </div>
 
           {setLists.length > 0 && (
@@ -270,8 +298,15 @@ export function NewBookingDialog({
           </div>
         </div>
         <DialogFooter>
-          <Button onClick={submit} disabled={pending || !title}>
-            {pending ? "Creating…" : "Create & notify"}
+          <Button
+            variant="outline"
+            onClick={() => submit(true)}
+            disabled={pending || !title || memberIds.length === 0}
+          >
+            Save draft
+          </Button>
+          <Button onClick={() => submit(false)} disabled={pending || !title || memberIds.length === 0}>
+            {pending ? "Saving…" : "Create & notify"}
           </Button>
         </DialogFooter>
       </DialogContent>

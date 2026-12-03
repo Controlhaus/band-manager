@@ -22,6 +22,11 @@ import { EntryActions } from "@/components/calendar/entry-actions";
 import { EntryNotes } from "@/components/calendar/entry-notes";
 import { AcknowledgeCard } from "@/components/calendar/acknowledge-card";
 import { CancelEntryButton } from "@/components/calendar/cancel-entry-button";
+import {
+  AddMemberSelect,
+  NotifyMembersButton,
+  RemoveMemberButton,
+} from "@/components/calendar/participants";
 import { FileUpload } from "@/components/files/file-upload";
 import { FileList, type FileItem } from "@/components/files/file-list";
 import {
@@ -73,6 +78,10 @@ export default async function EntryDetailPage({
         },
       },
       attendances: { include: { user: { select: { id: true, name: true } } } },
+      participants: {
+        include: { user: { select: { id: true, name: true } } },
+        orderBy: { user: { name: "asc" } },
+      },
       acknowledgements: true,
       changeLogs: { orderBy: { changedAt: "asc" }, include: { changedBy: { select: { name: true } } } },
       bookingGroup: { select: { id: true, title: true } },
@@ -108,27 +117,40 @@ export default async function EntryDetailPage({
   const myStatusKey = attendanceByUser.get(user.id) ?? null;
   const statusByKey = new Map(statuses.map((s) => [s.key, s]));
 
+  // Only the entry's selected members are listed and counted.
+  const participants = entry.participants;
+  const participantIds = new Set(participants.map((p) => p.userId));
+  const isParticipant = participantIds.has(user.id);
+  const nonParticipants = members.filter((m) => !participantIds.has(m.userId));
+  // Booking candidates are notified via the poll on the booking page.
+  const canNotify =
+    canManageBooking &&
+    entry.status !== "CANCELLED" &&
+    !(entry.status === "TENTATIVE" && entry.bookingGroup);
+
   // Admin summary counts.
   const summary = statuses.map((s) => ({
     ...s,
-    count: entry.attendances.filter((a) => a.statusKey === s.key).length,
+    count: entry.attendances.filter(
+      (a) => a.statusKey === s.key && participantIds.has(a.userId),
+    ).length,
   }));
 
   // Acknowledgements (§17.2).
   const ackByUser = new Map(entry.acknowledgements.map((a) => [a.userId, a]));
   const isConfirmed = entry.status === "CONFIRMED";
-  const confirmedCount = members.filter((m) => {
+  const confirmedCount = participants.filter((m) => {
     const a = ackByUser.get(m.userId);
     return a && a.versionAtAck === entry.version;
   }).length;
-  const pendingNames = members
+  const pendingNames = participants
     .filter((m) => {
       const a = ackByUser.get(m.userId);
       return !a || a.versionAtAck < entry.version;
     })
     .map((m) => m.user.name);
   const myAck = ackByUser.get(user.id);
-  const needsAck = isConfirmed && (!myAck || myAck.versionAtAck < entry.version);
+  const needsAck = isConfirmed && isParticipant && (!myAck || myAck.versionAtAck < entry.version);
   const iAmStale = Boolean(isConfirmed && myAck && myAck.versionAtAck < entry.version);
 
   const setListVM: EntrySetListVM | null = entry.setList
@@ -202,7 +224,7 @@ export default async function EntryDetailPage({
             {entry.status === "CANCELLED" && <Badge variant="destructive">Cancelled</Badge>}
             {isConfirmed && (
               <Badge variant="outline">
-                Confirmed {confirmedCount}/{members.length}
+                Confirmed {confirmedCount}/{participants.length}
               </Badge>
             )}
           </div>
@@ -293,34 +315,44 @@ export default async function EntryDetailPage({
         <Card className="lg:col-span-2">
           <CardHeader className="flex-row items-center justify-between space-y-0">
             <CardTitle className="text-base">Attendance</CardTitle>
-            {canManage && (
-              <div className="flex flex-wrap gap-1">
-                {summary.map((s) => (
-                  <StatusChip key={s.key} color={s.color} label={`${s.label}: ${s.count}`} />
-                ))}
-              </div>
-            )}
+            <div className="flex flex-wrap items-center gap-2">
+              {canManage && (
+                <div className="flex flex-wrap gap-1">
+                  {summary.map((s) => (
+                    <StatusChip key={s.key} color={s.color} label={`${s.label}: ${s.count}`} />
+                  ))}
+                </div>
+              )}
+              {canNotify && participants.length > 0 && (
+                <NotifyMembersButton
+                  target={{ kind: "entry", entryId: entry.id }}
+                  label="Notify all"
+                />
+              )}
+            </div>
           </CardHeader>
           <CardContent className="space-y-3">
-            <div className="rounded-md border p-3">
-              <p className="mb-2 text-sm font-medium">Your response</p>
-              <AttendanceControl
-                entryId={entry.id}
-                statuses={statuses.map((s) => ({ key: s.key, label: s.label, color: s.color }))}
-                myStatusKey={myStatusKey}
-                canSet={can(act.role, "attendance:setOwn")}
-              />
-            </div>
+            {isParticipant && (
+              <div className="rounded-md border p-3">
+                <p className="mb-2 text-sm font-medium">Your response</p>
+                <AttendanceControl
+                  entryId={entry.id}
+                  statuses={statuses.map((s) => ({ key: s.key, label: s.label, color: s.color }))}
+                  myStatusKey={myStatusKey}
+                  canSet={can(act.role, "attendance:setOwn")}
+                />
+              </div>
+            )}
             <ul className="divide-y">
-              {members.map((m) => {
+              {participants.map((m) => {
                 const key = attendanceByUser.get(m.userId) ?? null;
                 const st = key ? statusByKey.get(key) : null;
                 const a = ackByUser.get(m.userId);
                 const stale = a && a.versionAtAck < entry.version;
                 return (
-                  <li key={m.id} className="flex items-center justify-between py-2 text-sm">
+                  <li key={m.id} className="flex items-center justify-between gap-2 py-2 text-sm">
                     <span>{m.user.name}</span>
-                    <span className="flex items-center gap-2">
+                    <span className="flex flex-wrap items-center justify-end gap-2">
                       {isConfirmed && a && (
                         <span className="text-xs text-muted-foreground">
                           {stale
@@ -328,12 +360,40 @@ export default async function EntryDetailPage({
                             : `confirmed ${formatInAct(a.acknowledgedAt, tz, "d MMM HH:mm")}`}
                         </span>
                       )}
+                      {canNotify && (
+                        <span className="text-xs text-muted-foreground">
+                          {m.notifiedAt
+                            ? `notified ${formatInAct(m.notifiedAt, tz, "d MMM HH:mm")}`
+                            : "not notified"}
+                        </span>
+                      )}
                       <StatusChip color={st?.color} label={st?.label ?? "No response"} />
+                      {canNotify && (
+                        <NotifyMembersButton
+                          target={{ kind: "entry", entryId: entry.id }}
+                          userIds={[m.userId]}
+                          label="Notify"
+                          variant="ghost"
+                        />
+                      )}
+                      {canManageBooking && (
+                        <RemoveMemberButton
+                          entryId={entry.id}
+                          userId={m.userId}
+                          name={m.user.name}
+                        />
+                      )}
                     </span>
                   </li>
                 );
               })}
             </ul>
+            {canManageBooking && (
+              <AddMemberSelect
+                entryId={entry.id}
+                options={nonParticipants.map((m) => m.user)}
+              />
+            )}
           </CardContent>
         </Card>
       </div>
